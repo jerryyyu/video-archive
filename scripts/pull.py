@@ -5,56 +5,43 @@ Usage:
     python scripts/pull.py --bucket 2025-12 --apply
     python scripts/pull.py --name DJI_20251215123456_0042_D.MP4 --apply
 """
+
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
-from pathlib import Path
 
-from common import Config, iter_files, load_config
+from common import (
+    CAPCUT,
+    Config,
+    Transfer,
+    copy_files,
+    iter_files,
+    load_config,
+    names_under,
+    print_total,
+    require_mounted_external,
+)
 
 
-def plan(cfg: Config, bucket: str | None, name: str | None) -> list[tuple[Path, Path]]:
-    if cfg.external_archive is None:
-        sys.exit("external_archive is not set in config")
-    if not cfg.external_archive.exists():
-        sys.exit(f"external archive not mounted: {cfg.external_archive}")
+def plan(cfg: Config, bucket: str | None, name: str | None) -> list[Transfer]:
+    external = require_mounted_external(cfg)
     if not bucket and not name:
         sys.exit("provide --bucket and/or --name")
 
-    existing = {p.name for p in iter_files(cfg.local_archive, cfg)}
-    if cfg.capcut_exports:
-        existing |= {p.name for p in iter_files(cfg.capcut_exports, cfg)}
-    actions: list[tuple[Path, Path]] = []
-    for src in iter_files(cfg.external_archive, cfg):
-        rel = src.relative_to(cfg.external_archive)
-        if bucket and not str(rel).startswith(f"{bucket}/"):
+    # CapCut exports restore to their own root, not the DJI archive.
+    capcut = cfg.capcut_exports or cfg.local_archive / CAPCUT
+    existing = names_under((cfg.local_archive, capcut), cfg)
+    transfers: list[Transfer] = []
+    for src in iter_files(external, cfg):
+        rel = src.relative_to(external)
+        in_bucket = not bucket or str(rel).startswith(f"{bucket}/")
+        if src.name in existing or not in_bucket or name not in (None, "", src.name):
             continue
-        if name and src.name != name:
-            continue
-        if src.name in existing:
-            continue
-        # CapCut exports restore to their own root, not the DJI archive.
-        if rel.parts[0] == "capcut" and cfg.capcut_exports:
-            dest = cfg.capcut_exports / Path(*rel.parts[1:])
-        else:
-            dest = cfg.local_archive / rel
-        actions.append((src, dest))
-    return actions
-
-
-def run(actions: list[tuple[Path, Path]], apply: bool) -> None:
-    total_bytes = sum(src.stat().st_size for src, _ in actions)
-    print(f"{len(actions)} file(s) to pull, {total_bytes / 1_073_741_824:.2f} GB total")
-    if not apply:
-        print("(dry run — pass --apply to copy)")
-        return
-
-    for src, dest in actions:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        print(f"pulled {src.name} -> {dest.parent.name}/")
+        is_capcut = rel.parts[0] == CAPCUT
+        dest = capcut / rel.relative_to(CAPCUT) if is_capcut else cfg.local_archive / rel
+        transfers.append(Transfer(src, dest))
+    return transfers
 
 
 def main() -> None:
@@ -64,9 +51,9 @@ def main() -> None:
     ap.add_argument("--name", help="pull a specific filename")
     args = ap.parse_args()
 
-    cfg = load_config()
-    actions = plan(cfg, args.bucket, args.name)
-    run(actions, args.apply)
+    transfers = plan(load_config(), args.bucket, args.name)
+    print_total(transfers, "pull")
+    copy_files(transfers, "pulled", apply=args.apply)
 
 
 if __name__ == "__main__":

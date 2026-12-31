@@ -1,0 +1,20 @@
+# Lint and type-check settings only; the scripts need no install.
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["F", "E", "B", "BLE", "C4", "C90", "ANN", "ARG", "FBT", "PERF", "PL", "RET", "RUF", "SIM", "UP"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-branches = 10
+max-nested-blocks = 3
+
+[tool.pyright]
+include = ["scripts"]
+extraPaths = ["scripts"]
+pythonVersion = "3.9"
+typeCheckingMode = "strict"

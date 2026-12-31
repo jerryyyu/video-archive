@@ -10,6 +10,7 @@ Usage:
     python scripts/reorganize.py --target external --apply
     python scripts/reorganize.py --target local --apply
 """
+
 from __future__ import annotations
 
 import argparse
@@ -18,78 +19,59 @@ import shutil
 import sys
 from pathlib import Path
 
-from common import Config, iter_files, load_config, year_month_bucket
+from common import (
+    CAPCUT,
+    UNSORTED,
+    Config,
+    Transfer,
+    iter_files,
+    load_config,
+    print_bucket_counts,
+    require_external,
+    year_month_bucket,
+)
 
-BUCKET_RE = re.compile(r"^\d{4}-\d{2}$")
+BUCKET_RE = re.compile(rf"\d{{4}}-\d{{2}}|{UNSORTED}|{CAPCUT}")
 
 
-def plan(cfg: Config, target: str) -> list[tuple[Path, Path]]:
-    if target == "local":
-        root = cfg.local_archive
-    elif target == "external":
-        if cfg.external_archive is None:
-            sys.exit("external_archive is not set in config")
-        root = cfg.external_archive
-    else:
-        sys.exit(f"unknown --target {target}")
-
-    if not root.exists():
-        sys.exit(f"root does not exist: {root}")
-
-    actions: list[tuple[Path, Path]] = []
+def plan(cfg: Config, root: Path) -> list[Transfer]:
+    transfers: list[Transfer] = []
     for src in iter_files(root, cfg):
-        rel = src.relative_to(root)
-        if not rel.parts:
-            continue
-        top = rel.parts[0]
-        if top == "capcut":  # CapCut exports keep their project layout
-            continue
-        bucket = year_month_bucket(src.name) or "unsorted"
-        if top == bucket:
-            continue
-        dest = root / bucket / src.name
-        actions.append((src, dest))
-    return actions
+        bucket = year_month_bucket(src.name) or UNSORTED
+        # CapCut exports keep their project layout.
+        if src.relative_to(root).parts[0] not in (CAPCUT, bucket):
+            transfers.append(Transfer(src, root / bucket / src.name))
+    return transfers
 
 
-def run(actions: list[tuple[Path, Path]], root: Path, apply: bool) -> None:
-    by_bucket: dict[str, int] = {}
-    for _, dest in actions:
-        by_bucket[dest.parent.name] = by_bucket.get(dest.parent.name, 0) + 1
-
-    print(f"{len(actions)} file(s) to move under {root}")
-    for bucket, n in sorted(by_bucket.items()):
-        print(f"  -> {bucket}: {n}")
-
-    if not apply:
-        print("\n(dry run — pass --apply to move)")
-        return
-
+def move_files(transfers: list[Transfer]) -> int:
+    """Move each file unless its destination exists; return how many were skipped."""
     collisions = 0
-    for src, dest in actions:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
+    for t in transfers:
+        t.dest.parent.mkdir(parents=True, exist_ok=True)
+        if t.dest.exists():
             collisions += 1
-            print(f"skip (already at dest): {src.name}")
-            continue
-        shutil.move(str(src), str(dest))
+            print(f"skip (already at dest): {t.src.name}")
+        else:
+            shutil.move(str(t.src), str(t.dest))
+    return collisions
 
-    # Clean up empty non-bucket directories.
+
+def remove_empty_dirs(root: Path) -> int:
+    """Remove empty top-level folders that aren't buckets; return how many went."""
     removed = 0
-    for d in sorted(root.iterdir(), key=lambda p: p.name):
-        if not d.is_dir() or BUCKET_RE.match(d.name) or d.name in ("unsorted", "capcut"):
+    for d in sorted(root.iterdir()):
+        if not d.is_dir() or BUCKET_RE.fullmatch(d.name):
             continue
         try:
             d.rmdir()
+        except OSError:
+            remaining = [p.name for p in d.iterdir()]
+            print(f"kept {d.name} ({len(remaining)} file(s) left): {remaining[:5]}")
+        else:
             removed += 1
             print(f"removed empty dir: {d.name}")
-        except OSError:
-            remaining = list(d.iterdir())
-            print(f"kept {d.name} ({len(remaining)} file(s) left): {[p.name for p in remaining[:5]]}")
-
-    print(f"\nmoved {len(actions) - collisions} file(s), removed {removed} empty dir(s)")
-    if collisions:
-        print(f"{collisions} file(s) already at destination (skipped)")
+    return removed
 
 
 def main() -> None:
@@ -99,9 +81,22 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = load_config()
-    root = cfg.local_archive if args.target == "local" else cfg.external_archive
-    actions = plan(cfg, args.target)
-    run(actions, root, args.apply)
+    root = cfg.local_archive if args.target == "local" else require_external(cfg)
+    if not root.exists():
+        sys.exit(f"root does not exist: {root}")
+
+    transfers = plan(cfg, root)
+    print(f"{len(transfers)} file(s) to move under {root}")
+    print_bucket_counts(transfers, "-> ")
+    if not args.apply:
+        print("\n(dry run — pass --apply to move)")
+        return
+
+    collisions = move_files(transfers)
+    removed = remove_empty_dirs(root)
+    print(f"\nmoved {len(transfers) - collisions} file(s), removed {removed} empty dir(s)")
+    if collisions:
+        print(f"{collisions} file(s) already at destination (skipped)")
 
 
 if __name__ == "__main__":

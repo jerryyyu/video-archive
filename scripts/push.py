@@ -9,61 +9,46 @@ Usage:
     python scripts/push.py --apply --bucket 2026-04   # only one year-month
     python scripts/push.py --apply --bucket capcut    # only CapCut exports
 """
+
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 from pathlib import Path
 
-from common import Config, iter_files, load_config
+from common import (
+    CAPCUT,
+    Config,
+    Transfer,
+    copy_files,
+    iter_files,
+    load_config,
+    names_under,
+    print_total,
+    require_external,
+)
 
 
-def plan(cfg: Config, bucket_filter: str | None) -> list[tuple[Path, Path]]:
-    if cfg.external_archive is None:
-        sys.exit("external_archive is not set in config — set it once the drive is plugged in")
-    if not cfg.external_archive.parent.exists():
-        sys.exit(f"external archive parent does not exist: {cfg.external_archive.parent}")
+def plan(cfg: Config, bucket: str | None) -> list[Transfer]:
+    external = require_external(cfg, hint=" — set it once the drive is plugged in")
+    if not external.parent.exists():
+        sys.exit(f"external archive parent does not exist: {external.parent}")
 
-    existing = {p.name for p in iter_files(cfg.external_archive, cfg)}
-    actions: list[tuple[Path, Path]] = []
-    seen: set[str] = set()
-    for root in cfg.local_scan_roots:
-        if not root.exists():
-            continue
+    # Each source root, with the folder it maps to on the external drive.
+    sources = [(root, Path()) for root in cfg.local_scan_roots]
+    if cfg.capcut_exports:
+        sources.append((cfg.capcut_exports, Path(CAPCUT)))
+
+    seen = names_under((external,), cfg)
+    transfers: list[Transfer] = []
+    for root, folder in sources:
         for src in iter_files(root, cfg):
-            if src.name in existing or src.name in seen:
+            rel = folder / src.relative_to(root)
+            if src.name in seen or (bucket and not str(rel).startswith(f"{bucket}/")):
                 continue
-            rel = src.relative_to(root)
-            if bucket_filter and not str(rel).startswith(f"{bucket_filter}/"):
-                continue
-            actions.append((src, cfg.external_archive / rel))
+            transfers.append(Transfer(src, external / rel))
             seen.add(src.name)
-
-    # CapCut exports land under <external>/capcut/, preserving project layout.
-    if cfg.capcut_exports and cfg.capcut_exports.exists():
-        for src in iter_files(cfg.capcut_exports, cfg):
-            if src.name in existing or src.name in seen:
-                continue
-            rel = Path("capcut") / src.relative_to(cfg.capcut_exports)
-            if bucket_filter and not str(rel).startswith(f"{bucket_filter}/"):
-                continue
-            actions.append((src, cfg.external_archive / rel))
-            seen.add(src.name)
-    return actions
-
-
-def run(actions: list[tuple[Path, Path]], apply: bool) -> None:
-    total_bytes = sum(src.stat().st_size for src, _ in actions)
-    print(f"{len(actions)} file(s) to push, {total_bytes / 1_073_741_824:.2f} GB total")
-    if not apply:
-        print("(dry run — pass --apply to copy)")
-        return
-
-    for src, dest in actions:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        print(f"pushed {src.name} -> {dest.parent.name}/")
+    return transfers
 
 
 def main() -> None:
@@ -72,9 +57,9 @@ def main() -> None:
     ap.add_argument("--bucket", help="only this YYYY-MM bucket (or any top-level dir)")
     args = ap.parse_args()
 
-    cfg = load_config()
-    actions = plan(cfg, args.bucket)
-    run(actions, args.apply)
+    transfers = plan(load_config(), args.bucket)
+    print_total(transfers, "push")
+    copy_files(transfers, "pushed", apply=args.apply)
 
 
 if __name__ == "__main__":

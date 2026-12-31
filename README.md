@@ -80,3 +80,7 @@ python scripts/status.py --only-on camera         # not yet ingested
 The manifest isn't committed, so each clone keeps its own. Running `scan.py`
 with the camera and external drive plugged in rebuilds it from what's actually
 on disk.
+
+## Checks
+
+`ruff check` and `pyright` read their strict settings from `pyproject.toml`.

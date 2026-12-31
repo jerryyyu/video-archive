@@ -9,49 +9,60 @@ Format:
      "camera": "DJI_013", "local": "2026-04", "external": null,
      "last_scanned": "2026-06-14T21:50:00"}
 """
+
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from typing import Literal, TypedDict
 
 from common import REPO_ROOT
 
 MANIFEST_PATH = REPO_ROOT / "manifest.jsonl"
 
+Device = Literal["camera", "local", "external"]
+DEVICES: tuple[Device, ...] = ("camera", "local", "external")
 
-@dataclass
-class Record:
+
+class Record(TypedDict):
     name: str
-    bucket: str | None = None
-    size: int | None = None
-    camera: str | None = None     # subfolder on camera (e.g. "DJI_013") or None
-    local: str | None = None      # bucket on local (e.g. "2026-04") or None
-    external: str | None = None   # bucket on external or None
-    last_scanned: str = ""
+    bucket: str | None
+    size: int | None
+    camera: str | None  # subfolder on camera (e.g. "DJI_013") or None
+    local: str | None  # bucket on local (e.g. "2026-04") or None
+    external: str | None  # bucket on external or None
+    last_scanned: str
 
-    def locations(self) -> list[str]:
-        return [k for k in ("camera", "local", "external") if getattr(self, k)]
+
+def new_record(name: str) -> Record:
+    return {
+        "name": name,
+        "bucket": None,
+        "size": None,
+        "camera": None,
+        "local": None,
+        "external": None,
+        "last_scanned": "",
+    }
+
+
+def locations(record: Record) -> list[Device]:
+    return [d for d in DEVICES if record[d]]
 
 
 def load() -> dict[str, Record]:
     if not MANIFEST_PATH.exists():
         return {}
-    out: dict[str, Record] = {}
-    with MANIFEST_PATH.open() as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            d = json.loads(line)
-            r = Record(**d)
-            out[r.name] = r
-    return out
+    records: dict[str, Record] = {}
+    for line in MANIFEST_PATH.read_text().split("\n"):
+        if line.strip():
+            row = json.loads(line)
+            record = new_record(row["name"])
+            record.update(row)
+            records[record["name"]] = record
+    return records
 
 
 def save(records: dict[str, Record]) -> None:
     tmp = MANIFEST_PATH.with_suffix(".jsonl.tmp")
-    with tmp.open("w") as f:
-        for name in sorted(records):
-            f.write(json.dumps(asdict(records[name])) + "\n")
+    tmp.write_text("".join(json.dumps(records[name]) + "\n" for name in sorted(records)))
     tmp.replace(MANIFEST_PATH)
