@@ -72,6 +72,8 @@ python scripts/status.py --only-on camera         # not yet ingested
 - `.LRF` proxies, `.THM`/`.SCR` thumbnails, and macOS `._*` / `.DS_Store`
   cruft are excluded by default (see `rules` in `config.json`).
 - All scripts default to dry-run; pass `--apply` to actually move bytes.
+- If a different file is already at the destination, it is kept. The new
+  one is reported as `NOT COPIED`, and the script exits with status 1.
 - Sync direction is normally `camera -> local -> external`. `pull.py` exists
   for the occasional reverse trip when you need a clip back from cold storage.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import filecmp
 import fnmatch
 import json
 import re
@@ -116,13 +117,30 @@ def print_bucket_counts(transfers: list[Transfer], prefix: str) -> None:
 
 
 def copy_files(transfers: list[Transfer], done: str, *, apply: bool) -> None:
-    """Copy each file, never overwriting one that already exists. Dry run unless apply."""
+    """Copy each file, never overwriting one that already exists. Dry run unless apply.
+
+    Exits with an error at the end if another file was in the way of any of them."""
     if not apply:
         print("(dry run — pass --apply to copy)")
         return
+    collisions = 0
     for t in transfers:
         if t.dest.exists():
+            if not same_contents(t.src, t.dest):
+                collisions += 1
+                print(f"NOT COPIED, another file is there: {t.src} -> {t.dest}", file=sys.stderr)
             continue
         t.dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(t.src, t.dest)
         print(f"{done} {t.src.name} -> {t.dest.parent.name}/")
+    if collisions:
+        print(f"{collisions} file(s) NOT copied; rename them and run again", file=sys.stderr)
+        sys.exit(1)
+
+
+def same_contents(a: Path, b: Path) -> bool:
+    """False also when they can't be compared."""
+    try:
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False

@@ -14,7 +14,7 @@ max-branches = 10
 max-nested-blocks = 3
 
 [tool.pyright]
-include = ["scripts"]
+include = ["scripts", "tests"]
 extraPaths = ["scripts"]
 pythonVersion = "3.9"
 typeCheckingMode = "strict"
