@@ -10,6 +10,7 @@ Usage:
     python scripts/scan.py --local-only
     python scripts/scan.py --external-only
 """
+
 from __future__ import annotations
 
 import argparse
@@ -17,103 +18,92 @@ from datetime import datetime
 from pathlib import Path
 
 import manifest
-from common import Config, iter_files, load_config, year_month_bucket
+from common import CAPCUT, Config, iter_files, load_config, year_month_bucket
+
+# {filename: (presence marker, size in bytes)}
+Found = dict[str, tuple[str, int]]
 
 
-def _bucket_for(path: Path, root: Path) -> str:
-    """Top-level subfolder of `path` under `root`, used as a presence marker."""
-    rel = path.relative_to(root)
-    return rel.parts[0] if rel.parts else ""
+def scan_root(root: Path, cfg: Config, marker: str | None = None) -> Found:
+    """Find files under root, marking each with `marker` or its top-level folder."""
+    return {
+        p.name: (marker or p.relative_to(root).parts[0], p.stat().st_size)
+        for p in iter_files(root, cfg)
+    }
 
 
-def scan_device(root: Path, cfg: Config, marker: str | None = None) -> dict[str, tuple[str, int]]:
-    """Return {filename: (bucket_or_subfolder, size_bytes)}.
+def scan_camera(cfg: Config) -> Found | None:
+    dcim = cfg.camera_mount / "DCIM"
+    if not dcim.exists():
+        print(f"camera: not mounted at {cfg.camera_mount} (skipped — existing entries preserved)")
+        return None
+    found = scan_root(dcim, cfg)
+    print(f"camera: {len(found)} files")
+    return found
 
-    `marker` overrides the per-file presence marker (used for the CapCut
-    exports root, where subfolders are project names rather than buckets).
-    """
-    if not root.exists():
-        return {}
-    out: dict[str, tuple[str, int]] = {}
-    for p in iter_files(root, cfg):
-        out[p.name] = (marker or _bucket_for(p, root), p.stat().st_size)
-    return out
+
+def scan_local(cfg: Config) -> Found | None:
+    roots = [r for r in cfg.local_scan_roots if r.exists()]
+    # CapCut subfolders are project names rather than buckets.
+    capcut = scan_root(cfg.capcut_exports, cfg, marker=CAPCUT) if cfg.capcut_exports else {}
+    if not roots and not capcut:
+        print("local: no roots exist (skipped)")
+        return None
+    found: Found = {}
+    for root in reversed(roots):  # earlier roots win, CapCut over all
+        found.update(scan_root(root, cfg))
+    found.update(capcut)
+    suffix = f" + {len(capcut)} capcut exports" if capcut else ""
+    print(f"local: {len(found)} files across {len(roots)} root(s){suffix}")
+    return found
+
+
+def scan_external(cfg: Config) -> Found | None:
+    if not cfg.external_archive or not cfg.external_archive.exists():
+        print("external: not mounted (skipped — existing entries preserved)")
+        return None
+    found = scan_root(cfg.external_archive, cfg)
+    print(f"external: {len(found)} files")
+    return found
+
+
+SCANNERS = {"camera": scan_camera, "local": scan_local, "external": scan_external}
+
+
+def update_device(
+    records: dict[str, manifest.Record], device: manifest.Device, found: Found
+) -> None:
+    now = datetime.now().isoformat(timespec="seconds")
+    # Clear this device on every record first so removals are reflected.
+    for r in records.values():
+        r[device] = None
+    for name, (marker, size) in found.items():
+        r = records.setdefault(name, manifest.new_record(name))
+        fallback = CAPCUT if marker == CAPCUT else None
+        r["bucket"] = r["bucket"] or year_month_bucket(name) or fallback
+        r["size"] = size
+        r[device] = marker
+        r["last_scanned"] = now
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--camera-only", action="store_true")
-    ap.add_argument("--local-only", action="store_true")
-    ap.add_argument("--external-only", action="store_true")
-    args = ap.parse_args()
+    for device in manifest.DEVICES:
+        ap.add_argument(f"--{device}-only", action="append_const", const=device, dest="devices")
+    selected = ap.parse_args().devices or manifest.DEVICES
 
     cfg = load_config()
     records = manifest.load()
-    now = datetime.now().isoformat(timespec="seconds")
+    for device in manifest.DEVICES:
+        found = SCANNERS[device](cfg) if device in selected else None
+        if found is not None:
+            update_device(records, device, found)
 
-    do_all = not (args.camera_only or args.local_only or args.external_only)
-    camera_dcim = cfg.camera_mount / "DCIM"
-
-    if do_all or args.camera_only:
-        if camera_dcim.exists():
-            found = scan_device(camera_dcim, cfg)
-            _apply(records, found, "camera", now)
-            print(f"camera: {len(found)} files")
-        else:
-            print(f"camera: not mounted at {cfg.camera_mount} (skipped — existing entries preserved)")
-
-    if do_all or args.local_only:
-        roots = [r for r in cfg.local_scan_roots if r.exists()]
-        capcut_found = {}
-        if cfg.capcut_exports and cfg.capcut_exports.exists():
-            capcut_found = scan_device(cfg.capcut_exports, cfg, marker="capcut")
-        if roots or capcut_found:
-            found = dict(capcut_found)
-            for root in roots:
-                for name, val in scan_device(root, cfg).items():
-                    found.setdefault(name, val)
-            _apply(records, found, "local", now)
-            print(f"local: {len(found)} files across {len(roots)} root(s)"
-                  + (f" + {len(capcut_found)} capcut exports" if capcut_found else ""))
-        else:
-            print("local: no roots exist (skipped)")
-
-    if do_all or args.external_only:
-        if cfg.external_archive and cfg.external_archive.exists():
-            found = scan_device(cfg.external_archive, cfg)
-            _apply(records, found, "external", now)
-            print(f"external: {len(found)} files")
-        else:
-            print("external: not mounted (skipped — existing entries preserved)")
-
-    # Drop records that have no presence anywhere.
-    dropped = [n for n, r in records.items() if not r.locations()]
-    for n in dropped:
-        del records[n]
-    if dropped:
-        print(f"dropped {len(dropped)} stale entries")
-
-    manifest.save(records)
-    print(f"manifest now tracks {len(records)} files at {manifest.MANIFEST_PATH}")
-
-
-def _apply(records: dict[str, manifest.Record], found: dict[str, tuple[str, int]], device: str, now: str) -> None:
-    # Clear this device on every record first so removals are reflected.
-    for r in records.values():
-        setattr(r, device, None)
-    for name, (bucket_or_subfolder, size) in found.items():
-        # Non-DJI files under a "capcut" marker bucket as "capcut".
-        fallback = "capcut" if bucket_or_subfolder == "capcut" else None
-        r = records.get(name)
-        if r is None:
-            r = manifest.Record(name=name, bucket=year_month_bucket(name) or fallback, size=size)
-            records[name] = r
-        else:
-            r.size = size
-            if r.bucket is None:
-                r.bucket = year_month_bucket(name) or fallback
-        setattr(r, device, bucket_or_subfolder)
-        r.last_scanned = now
+    kept = {name: r for name, r in records.items() if manifest.locations(r)}
+    if len(kept) < len(records):
+        print(f"dropped {len(records) - len(kept)} stale entries")
+    manifest.save(kept)
+    print(f"manifest now tracks {len(kept)} files at {manifest.MANIFEST_PATH}")
 
 
 if __name__ == "__main__":

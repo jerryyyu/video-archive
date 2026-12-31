@@ -1,113 +1,146 @@
-"""Shared helpers: config loading, filename parsing, file discovery."""
+"""Shared helpers: config loading, filename parsing, file discovery, safe copying."""
+
 from __future__ import annotations
 
+import filecmp
 import fnmatch
 import json
 import re
+import shutil
+import sys
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DJI_NAME_RE = re.compile(r"DJI_(\d{4})(\d{2})(\d{2})(\d{6})_(\d+)_[A-Z](\.[A-Za-z0-9]+)$")
+DJI_NAME_RE = re.compile(r"DJI_(\d{4})(\d{2})\d{2}\d{6}_\d+_[A-Z]\.[A-Za-z0-9]+$")
+UNSORTED = "unsorted"  # bucket for names without a DJI timestamp
+CAPCUT = "capcut"  # bucket and external folder for CapCut exports
 
 
 @dataclass(frozen=True)
 class Config:
-    camera_mounts: Tuple[Path, ...]
+    camera_mount: Path
     local_archive: Path
-    local_scan_extras: Tuple[Path, ...]
-    external_archive: Optional[Path]
-    capcut_exports: Optional[Path]
-    exclude_extensions: Tuple[str, ...]
-    exclude_glob: Tuple[str, ...]
-    exclude_dirs: Tuple[str, ...]
+    local_scan_roots: tuple[Path, ...]
+    external_archive: Path | None
+    capcut_exports: Path | None
+    exclude_extensions: tuple[str, ...]
+    exclude_glob: tuple[str, ...]
+    exclude_dirs: frozenset[str]
 
-    @property
-    def camera_mount(self) -> Path:
-        """First configured camera mount that's plugged in (else the first configured)."""
-        for m in self.camera_mounts:
-            if (m / "DCIM").exists():
-                return m
-        return self.camera_mounts[0]
 
-    @property
-    def local_scan_roots(self) -> Tuple[Path, ...]:
-        """All local paths that scan.py should walk."""
-        return (self.local_archive, *self.local_scan_extras)
+@dataclass(frozen=True)
+class Transfer:
+    src: Path
+    dest: Path
 
 
 def load_config() -> Config:
-    base = _read_json(REPO_ROOT / "config.json")
-    override = REPO_ROOT / "config.local.json"
-    if override.exists():
-        _merge(base, _read_json(override))
-    paths = base["paths"]
-    rules = base["rules"]
-    ext = paths["external_archive"].strip()
-    capcut = paths.get("capcut_exports", "").strip()
+    layers = [REPO_ROOT / "config.json", REPO_ROOT / "config.local.json"]
+    raw = [json.loads(p.read_text()) for p in layers if p.exists()]
+    # Untyped JSON stops here: later files override earlier ones key by key.
+    paths: dict[str, Any] = {k: v for layer in raw for k, v in layer.get("paths", {}).items()}
+    rules: dict[str, Any] = {k: v for layer in raw for k, v in layer.get("rules", {}).items()}
+
+    mounts = [Path(p).expanduser() for p in paths.get("camera_mounts") or [paths["camera_mount"]]]
+    local_archive = Path(paths["local_archive"]).expanduser()
+    extras = (Path(p).expanduser() for p in paths.get("local_scan_extras", []))
     return Config(
-        camera_mounts=tuple(Path(p).expanduser() for p in paths.get("camera_mounts") or [paths["camera_mount"]]),
-        local_archive=Path(paths["local_archive"]).expanduser(),
-        local_scan_extras=tuple(Path(p).expanduser() for p in paths.get("local_scan_extras", [])),
-        external_archive=Path(ext).expanduser() if ext else None,
-        capcut_exports=Path(capcut).expanduser() if capcut else None,
+        # The first mount that's plugged in, else the first configured.
+        camera_mount=next((m for m in mounts if (m / "DCIM").exists()), mounts[0]),
+        local_archive=local_archive,
+        local_scan_roots=(local_archive, *extras),
+        external_archive=_optional_path(paths["external_archive"]),
+        capcut_exports=_optional_path(paths.get("capcut_exports", "")),
         exclude_extensions=tuple(e.lower() for e in rules["exclude_extensions"]),
         exclude_glob=tuple(rules["exclude_glob"]),
-        exclude_dirs=tuple(rules.get("exclude_dirs", [])),
+        exclude_dirs=frozenset(rules.get("exclude_dirs", [])),
     )
 
 
-def _read_json(path: Path) -> dict:
-    with path.open() as f:
-        return json.load(f)
+def _optional_path(text: str) -> Path | None:
+    return Path(text.strip()).expanduser() if text.strip() else None
 
 
-def _merge(into: dict, src: dict) -> None:
-    for k, v in src.items():
-        if isinstance(v, dict) and isinstance(into.get(k), dict):
-            _merge(into[k], v)
-        else:
-            into[k] = v
+def require_external(cfg: Config, hint: str = "") -> Path:
+    if cfg.external_archive is None:
+        sys.exit(f"external_archive is not set in config{hint}")
+    return cfg.external_archive
 
 
-def parse_dji_name(name: str) -> Optional[Tuple[int, int, int]]:
-    """Return (year, month, day) parsed from a DJI filename, or None."""
+def require_mounted_external(cfg: Config) -> Path:
+    external = require_external(cfg)
+    if not external.exists():
+        sys.exit(f"external archive not mounted: {external}")
+    return external
+
+
+def year_month_bucket(name: str) -> str | None:
+    """Return "YYYY-MM" parsed from a DJI filename, or None."""
     m = DJI_NAME_RE.search(name)
-    if not m:
-        return None
-    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return f"{m[1]}-{m[2]}" if m else None
 
 
-def year_month_bucket(name: str) -> Optional[str]:
-    parsed = parse_dji_name(name)
-    if not parsed:
-        return None
-    y, mo, _ = parsed
-    return f"{y:04d}-{mo:02d}"
-
-
-def is_excluded(name: str, cfg: Config) -> bool:
-    lower = name.lower()
-    if any(lower.endswith(ext) for ext in cfg.exclude_extensions):
-        return True
-    return any(fnmatch.fnmatch(name, pat) for pat in cfg.exclude_glob)
-
-
-def iter_files(root: Path, cfg: Config):
-    """Yield (path, relative_name) for every video file under root, excluding rule matches."""
+def iter_files(root: Path, cfg: Config) -> Iterator[Path]:
+    """Yield every video file under root (none if it's missing), excluding rule matches."""
     if not root.exists():
         return
     for p in root.rglob("*"):
-        if not p.is_file():
-            continue
-        if is_excluded(p.name, cfg):
-            continue
-        if cfg.exclude_dirs and any(part in cfg.exclude_dirs for part in p.relative_to(root).parts[:-1]):
-            continue
-        yield p
+        excluded = (
+            p.name.lower().endswith(cfg.exclude_extensions)
+            or any(fnmatch.fnmatch(p.name, pat) for pat in cfg.exclude_glob)
+            or not cfg.exclude_dirs.isdisjoint(p.relative_to(root).parts[:-1])
+        )
+        if p.is_file() and not excluded:
+            yield p
 
 
-def index_by_basename(root: Path, cfg: Config):
-    """Map basename -> path for files already present under root."""
-    return {p.name: p for p in iter_files(root, cfg)}
+def names_under(roots: Iterable[Path], cfg: Config) -> set[str]:
+    return {p.name for root in roots for p in iter_files(root, cfg)}
+
+
+def format_gb(size: int) -> str:
+    return f"{size / 1_073_741_824:.2f} GB"
+
+
+def print_total(transfers: list[Transfer], verb: str) -> None:
+    size = sum(t.src.stat().st_size for t in transfers)
+    print(f"{len(transfers)} file(s) to {verb}, {format_gb(size)} total")
+
+
+def print_bucket_counts(transfers: list[Transfer], prefix: str) -> None:
+    for bucket, n in sorted(Counter(t.dest.parent.name for t in transfers).items()):
+        print(f"  {prefix}{bucket}: {n}")
+
+
+def copy_files(transfers: list[Transfer], done: str, *, apply: bool) -> None:
+    """Copy each file, never overwriting one that already exists. Dry run unless apply.
+
+    Exits with an error at the end if another file was in the way of any of them."""
+    if not apply:
+        print("(dry run — pass --apply to copy)")
+        return
+    collisions = 0
+    for t in transfers:
+        if t.dest.exists():
+            if not same_contents(t.src, t.dest):
+                collisions += 1
+                print(f"NOT COPIED, another file is there: {t.src} -> {t.dest}", file=sys.stderr)
+            continue
+        t.dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(t.src, t.dest)
+        print(f"{done} {t.src.name} -> {t.dest.parent.name}/")
+    if collisions:
+        print(f"{collisions} file(s) NOT copied; rename them and run again", file=sys.stderr)
+        sys.exit(1)
+
+
+def same_contents(a: Path, b: Path) -> bool:
+    """False also when they can't be compared."""
+    try:
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
